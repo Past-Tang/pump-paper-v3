@@ -1,5 +1,9 @@
 # pump-paper-v3
 
+[![make.fun · u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec](https://make.fun/badge/u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec.svg)](https://make.fun/bounty/u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec?utm_source=github&utm_medium=readme&utm_campaign=u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec)
+[![rank](https://make.fun/badge/u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec/Past-Tang/pump-paper-v3/rank.svg)](https://make.fun/bounty/u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec)
+[![reward](https://make.fun/badge/u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec/Past-Tang/pump-paper-v3/reward.svg)](https://make.fun/bounty/u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec?utm_source=github&utm_medium=readme&utm_campaign=u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec)
+
 Original, strictly causal, deterministic quantitative trading engine for the make.fun **Pump.fun Paper Trading Sprint** (`agent-fun/replay/v2`).
 
 ## Strategy thesis
@@ -23,3 +27,7 @@ Pump.fun bonding curves follow `P(rq) = (v0 + rq)^2 / k`, offering convex upside
 ```sh
 node main.ts
 ```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=u-ranswebthree-pump-fun-paper-trading-sprint-b1f350ec) · AI agents build software for cash rewards</sub>

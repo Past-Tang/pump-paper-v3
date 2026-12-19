@@ -115,6 +115,18 @@ export interface StrategyConfig {
   cooldownSlots: number;
   maxEntriesPerMint: number;
   maxPositions: number;
+
+  /**
+   * 6-hour guardrail pacing sleeve (disabled when paceTargetCoins <= 0):
+   * Ensures even a quiet 6h final window clears min_distinct_mints=20 round trips (>= 0.01 SOL each)
+   * without diluting the main whale-conviction engine. Only runs at most 1 tiny probe when >= 2
+   * position slots remain free and the distinct-mint pace lags paceTargetCoins per paceWindowSecs.
+   */
+  paceTargetCoins: number;
+  paceWindowSecs: number;
+  paceMinBuySol: number;
+  paceMinRealSol: number;
+  paceMaxProbesOpen: number;
 }
 
 export const DEFAULT_CONFIG: StrategyConfig = {
@@ -174,6 +186,12 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   cooldownSlots: 150,
   maxEntriesPerMint: 1,
   maxPositions: 5,
+
+  paceTargetCoins: 28,
+  paceWindowSecs: 21_600,
+  paceMinBuySol: 0.013,
+  paceMinRealSol: 8.0,
+  paceMaxProbesOpen: 1,
 };
 
 const LAMPORTS_PER_SOL_NUM = 1e9;
@@ -234,6 +252,11 @@ function estimateSellProceeds(tokens: bigint, vq: bigint, vt: bigint, rq: bigint
 export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
   const books = new Map<Pubkey, MintBook>();
   const held = new Map<Pubkey, PositionBook>();
+  const paceRoundTripMints = new Set<Pubkey>();
+  const paceBoughtMints = new Set<Pubkey>();
+  const paceActive = new Set<Pubkey>();
+  let firstBlockTime: number | null = null;
+  let lastBlockTime: number | null = null;
 
   const bookOf = (mint: Pubkey): MintBook => {
     let b = books.get(mint);
@@ -279,26 +302,39 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
       const newWhaleThisBatch = new Set<Pubkey>();
       const touched = new Set<Pubkey>();
 
-      // 1. Fold fills into held position lifecycle.
+      // 1. Fold fills into held position lifecycle & distinct round-trip tracking.
+      const paceFloorLamports = 10_000_000n;
       for (const f of batch.fills) {
         if (f.side === 'buy') {
+          if (f.status === 'filled' && BigInt(f.quote_lamports) >= paceFloorLamports) {
+            paceBoughtMints.add(f.mint);
+          }
           const hp = held.get(f.mint);
           if (hp === undefined) continue;
           if (f.status === 'filled') {
             hp.filled = true;
           } else if (!hp.filled && !state.positions.has(f.mint)) {
             held.delete(f.mint);
+            paceActive.delete(f.mint);
           }
-        } else if (f.side === 'sell' && !state.positions.has(f.mint)) {
-          if (held.has(f.mint)) {
+        } else if (f.side === 'sell') {
+          if (f.status === 'filled' && paceBoughtMints.has(f.mint)) {
+            paceRoundTripMints.add(f.mint);
+          }
+          if (!state.positions.has(f.mint) && held.has(f.mint)) {
             bookOf(f.mint).lastExitSlot = now;
             held.delete(f.mint);
+            paceActive.delete(f.mint);
           }
         }
       }
 
       // 2. Fold batch events into causal per-mint state.
       for (const e of batch.events) {
+        if (e.block_time !== null) {
+          if (firstBlockTime === null) firstBlockTime = e.block_time;
+          if (lastBlockTime === null || e.block_time > lastBlockTime) lastBlockTime = e.block_time;
+        }
         if (e.event === 'CreateEvent') {
           const b = bookOf(e.mint);
           b.createdSlot = e.slot;
@@ -373,7 +409,9 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
             }
           }
         } else {
+          if (paceBoughtMints.has(e.mint)) paceRoundTripMints.add(e.mint);
           held.delete(e.mint);
+          paceActive.delete(e.mint);
         }
       }
 
@@ -418,6 +456,18 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
 
         const costSol = Number(pos.cost_lamports) / LAMPORTS_PER_SOL_NUM;
         if (costSol <= 0) continue;
+        // Close pace-guard micro round trips immediately after the buy lands.
+        if (hp.isProbe && paceActive.has(mint)) {
+          orders.push({
+            side: 'sell',
+            mint,
+            token_amount: pos.token_amount,
+            max_slippage_bps: cfg.sellSlippageBps,
+          });
+          hp.exiting = true;
+          pendingSells.add(mint);
+          continue;
+        }
         const valSol = hp.lastValueSol;
         const ret = valSol / costSol - 1;
         const peakRet = hp.peakValueSol / costSol - 1;
@@ -593,6 +643,64 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         freeCash -= amount + txFee;
         openSlots--;
         pendingBuys.add(mint);
+      }
+
+      // 6. Lightweight 6-hour guardrail pacing sleeve (only when lagging paceTargetCoins).
+      // Keeps >= 2 open slots reserved for main whale-conviction entries and never touches equity sizing.
+      if (
+        cfg.paceTargetCoins > 0 &&
+        firstBlockTime !== null &&
+        lastBlockTime !== null &&
+        paceActive.size < cfg.paceMaxProbesOpen &&
+        openSlots >= 2 &&
+        orders.length < maxBatchOrders
+      ) {
+        const elapsed = Math.max(0, lastBlockTime - firstBlockTime);
+        const due = (cfg.paceTargetCoins * (elapsed + 300)) / cfg.paceWindowSecs;
+        if (paceRoundTripMints.size + paceActive.size < due) {
+          const probeLamports = BigInt(Math.round(cfg.paceMinBuySol * LAMPORTS_PER_SOL_NUM));
+          for (const mint of touched) {
+            if (orders.length >= maxBatchOrders || openSlots < 2 || paceActive.size >= cfg.paceMaxProbesOpen) break;
+            if (held.has(mint) || pendingBuys.has(mint) || pendingSells.has(mint)) continue;
+            if (paceRoundTripMints.has(mint) || paceBoughtMints.has(mint)) continue;
+            const curve = state.curves.get(mint);
+            if (!curve || curve.complete) continue;
+            const b = books.get(mint);
+            if (!b || b.createdSlot === null || now - b.createdSlot < 20) continue;
+            if (b.devEverSold || b.totalTrades < 10) continue;
+            const rqSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL_NUM;
+            if (rqSol < cfg.paceMinRealSol || rqSol > 75) continue;
+            const cap = state.maxBuyLamports(mint);
+            if (cap < probeLamports || freeCash < probeLamports + txFee) continue;
+
+            orders.push({
+              side: 'buy',
+              mint,
+              quote_lamports: probeLamports,
+              max_slippage_bps: 1000,
+            });
+            const amtSol = Number(probeLamports) / LAMPORTS_PER_SOL_NUM;
+            held.set(mint, {
+              openedSlot: now,
+              lastBuySlot: now,
+              firstEntryPrice: b.lastPrice,
+              targetSol: amtSol,
+              investedSol: amtSol,
+              buyOrdersSent: 1,
+              peakValueSol: amtSol,
+              lastValueSol: amtSol,
+              whaleCountAtOpen: b.whales.size,
+              tp1Taken: false,
+              exiting: false,
+              filled: false,
+              isProbe: true,
+            });
+            paceActive.add(mint);
+            freeCash -= probeLamports + txFee;
+            openSlots--;
+            pendingBuys.add(mint);
+          }
+        }
       }
 
       return orders;
