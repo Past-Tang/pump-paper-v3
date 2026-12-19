@@ -325,6 +325,10 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
             bookOf(f.mint).lastExitSlot = now;
             held.delete(f.mint);
             paceActive.delete(f.mint);
+          } else if (f.status !== 'filled') {
+            // Retry sell on the next batch if a tx failed or was rejected (e.g. failed_tx_bps).
+            const hp = held.get(f.mint);
+            if (hp !== undefined) hp.exiting = false;
           }
         }
       }
@@ -647,6 +651,12 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
 
       // 6. Lightweight 6-hour guardrail pacing sleeve (only when lagging paceTargetCoins).
       // Keeps >= 2 open slots reserved for main whale-conviction entries and never touches equity sizing.
+      for (const pm of [...paceActive]) {
+        if (!state.positions.has(pm) && !pendingBuys.has(pm) && !pendingSells.has(pm)) {
+          paceActive.delete(pm);
+          held.delete(pm);
+        }
+      }
       if (
         cfg.paceTargetCoins > 0 &&
         firstBlockTime !== null &&
