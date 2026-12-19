@@ -37,9 +37,16 @@ export interface StrategyConfig {
   entryPullback: number;
   /** Maximum slots after the qualifying whale buy during which entry is still valid. */
   entryExpirySlots: number;
-  /** Veto entry if creator has ever sold before entry. */
+  /** Veto entry if creator has ever sold before entry (ignored when ctoCooldownSlots > 0). */
   vetoIfDevEverSold: boolean;
-  /** Veto entry if tracked whale already sold >= whaleDumpFrac of their tokens before entry. */
+  /**
+   * Community-takeover (CTO) mode: when > 0, allows entries AFTER the creator sold, provided the
+   * creator has not sold within the last ctoCooldownSlots AND a fresh whale bought after the sell.
+   */
+  ctoCooldownSlots: number;
+  /** Minimum whale size (SOL) required for a post-dev-sell CTO entry (0 = same as minWhaleSol). */
+  ctoMinWhaleSol: number;
+  /** Require dev-sell cooldown to be > 0 before adding on an already-held CTO. */
   vetoIfWhaleSold: boolean;
   /** Fraction of a whale's bought tokens that must be sold to count as a whale dump (0..1). */
   whaleDumpFrac: number;
@@ -142,6 +149,8 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   entryPullback: 0.07,
   entryExpirySlots: 500,
   vetoIfDevEverSold: true,
+  ctoCooldownSlots: 100,
+  ctoMinWhaleSol: 0,
   vetoIfWhaleSold: true,
   whaleDumpFrac: 0.99,
   maxWashFlipShare: 1.0,
@@ -158,7 +167,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   maxConvictionMult: 2.0,
   accumulateBatches: 16,
   addCooldownSlots: 1,
-  addMaxChase: 0.5,
+  addMaxChase: 1.2,
   addMinReturn: -0.05,
   addOnNewWhale: true,
 
@@ -210,6 +219,7 @@ interface MintBook {
   userBoughtTokens: Map<string, bigint>;
   userSoldTokens: Map<string, bigint>;
   devEverSold: boolean;
+  lastDevSellSlot: number;
   whales: Map<string, number>; // wallet -> total qualifying buy SOL
   whalePeakPrice: number;
   lastWhaleSlot: number;
@@ -273,6 +283,7 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         userBoughtTokens: new Map(),
         userSoldTokens: new Map(),
         devEverSold: false,
+        lastDevSellSlot: -1_000_000_000,
         whales: new Map(),
         whalePeakPrice: 0,
         lastWhaleSlot: -1_000_000_000,
@@ -380,7 +391,11 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
               rq <= cfg.maxRealSol
             ) {
               const fracOk = cfg.minWhaleFracOfRq <= 0 || sol / rqPre >= cfg.minWhaleFracOfRq;
-              if (sol >= cfg.minWhaleSol && fracOk) {
+              const minW = b.devEverSold && cfg.ctoCooldownSlots > 0 && cfg.ctoMinWhaleSol > 0
+                ? cfg.ctoMinWhaleSol
+                : cfg.minWhaleSol;
+              const devCleared = !b.devEverSold || (cfg.ctoCooldownSlots > 0 && e.slot - b.lastDevSellSlot >= cfg.ctoCooldownSlots);
+              if (devCleared && sol >= minW && fracOk) {
                 const prevW = b.whales.get(e.user) ?? 0;
                 b.whales.set(e.user, prevW + sol);
                 b.lastWhaleSlot = e.slot;
@@ -396,6 +411,7 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
             b.sellSol += sol;
             if (e.user === b.creator) {
               b.devEverSold = true;
+              b.lastDevSellSlot = e.slot;
               devSoldThisBatch.add(e.mint);
             }
             if (b.whales.has(e.user)) {
@@ -535,7 +551,10 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         if (!curve || curve.complete) continue;
         const b = books.get(mint);
         if (!b) continue;
-        if (cfg.vetoIfDevEverSold && b.devEverSold) continue;
+        const devBlocked = cfg.ctoCooldownSlots > 0
+          ? (b.devEverSold && (now - b.lastDevSellSlot < cfg.ctoCooldownSlots || b.lastWhaleSlot <= b.lastDevSellSlot))
+          : (cfg.vetoIfDevEverSold && b.devEverSold);
+        if (devBlocked) continue;
         if (cfg.vetoIfWhaleSold && b.anyWhaleSold) continue;
         if (now - hp.lastBuySlot < cfg.addCooldownSlots) continue;
 
@@ -590,7 +609,10 @@ export function createPumpV3Bot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
 
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL_NUM;
         if (rqSol < cfg.minRealSol || rqSol > cfg.maxRealSol) continue;
-        if (cfg.vetoIfDevEverSold && b.devEverSold) continue;
+        const devBlocked = cfg.ctoCooldownSlots > 0
+          ? (b.devEverSold && (now - b.lastDevSellSlot < cfg.ctoCooldownSlots || b.lastWhaleSlot <= b.lastDevSellSlot))
+          : (cfg.vetoIfDevEverSold && b.devEverSold);
+        if (devBlocked) continue;
         if (cfg.vetoIfWhaleSold && b.anyWhaleSold) continue;
 
         const isMain = b.whales.size >= cfg.minWhaleCount && now - b.lastWhaleSlot <= cfg.entryExpirySlots;
